@@ -1,0 +1,14 @@
+[project]
+name = "parakeet-dictate"
+version = "0.1.0"
+description = "Push-to-talk dictation daemon for macOS using NVIDIA Parakeet on Apple Silicon (MLX)."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "mlx>=0.20",
+    "numpy>=2.4.4",
+    "parakeet-mlx>=0.5.1",
+    "pynput>=1.8.1",
+    "sounddevice>=0.5.5",
+    "soundfile>=0.13",
+]
