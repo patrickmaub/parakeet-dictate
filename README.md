@@ -2,13 +2,13 @@
 
 Lightweight push-to-talk dictation for macOS. Runs NVIDIA's Parakeet (TDT 0.6B) speech-to-text **fully on-device** on Apple Silicon via MLX — no cloud, no API keys, no network after the first model download.
 
-A small floating pill at the bottom of the screen shows whether it's listening or transcribing.
+A small floating pill at the bottom of the screen shows whether it's listening or transcribing. A 🎙 menu-bar item shows daily speech stats (words, speaking time, streak) and opens an HTML dashboard.
 
 ## Hotkeys
 
 - **Tap right ⌘** — start recording. Auto-stops after 1.5s of silence (or tap again to stop).
 - **Double-tap right ⌘** — continuous mode (won't auto-stop). Tap once to stop.
-- **Hold right ⌘ for 3s** — force-restart the daemon (useful if audio gets stuck).
+- **Hold right ⌘ for 3s** — kill switch: hard-exits the daemon and launchd respawns it (useful if anything gets stuck). Also available as "Restart Engine" in the 🎙 menu.
 
 Left ⌘ is left alone. Other ⌘+key shortcuts (⌘V, ⌘Tab, ⌘Space, …) are unaffected — taps that include another key are ignored.
 
@@ -83,6 +83,8 @@ For the LaunchAgent, add them under `<key>EnvironmentVariables</key>` in the pli
 - Audio is transcribed by [`parakeet-mlx`](https://github.com/senstella/parakeet-mlx) on the GPU (Metal via MLX). Single dedicated worker thread because MLX GPU streams are thread-local.
 - Text is injected via clipboard + AppleScript-driven ⌘V; previous clipboard contents are restored shortly after.
 - A small floating overlay (AppKit + `NSVisualEffectView` blur) shows status.
+- Taps are handed off the pynput listener thread to a dispatcher thread, so a wedged audio stop can never freeze the hotkeys. Stream teardown is fully async (`abort()` + `close()` on a throwaway thread): PortAudio's stop can deadlock against the CoreAudio HAL, so a hung teardown is simply abandoned — the utterance still transcribes — and the daemon respawns at the next idle moment to clear the leak. An independent watchdog also hard-exits (launchd respawns) if the listener dies, a tap handler or transcription hangs, the audio stream stalls, or continuous mode runs past 20 minutes.
+- Every transcription is logged to `stats.db` (SQLite). `stats.py` powers the menu-bar summaries and renders `stats.html`; run `uv run python stats.py` for a terminal summary or `uv run python stats.py open` for the dashboard. Everything stays on-device.
 
 ## Troubleshooting
 

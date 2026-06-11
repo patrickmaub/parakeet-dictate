@@ -9,5 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
-# Runtime logs
+# Runtime logs & local stats (private transcripts)
 daemon.log
+stats.db
+stats.db-*
+stats.html
