@@ -12,15 +12,23 @@ recorded in stats.db (see stats.py / the 🎙 menu-bar item).
 Reliability design: the pynput listener thread does almost nothing — taps are
 handed to a dispatcher thread, the kill switch fires os._exit() from its own
 timer thread, and an independent watchdog exits for launchd respawn whenever
-any part (listener, tap handling, audio stream, transcription) wedges.
+any part (listener, tap handling, audio stream, transcription, or the AppKit
+main loop) wedges. A flock guards against double instances, and a failed or
+hung model load exits instead of leaving a zombie that KeepAlive trusts.
+
+UI preview without loading the model / touching the mic:
+  PARAKEET_UI_PREVIEW=1 uv run python main.py
 """
 import os
+import sys
 import time
+import fcntl
 import threading
 import tempfile
 import subprocess
 import logging
 import queue
+from collections import deque
 
 import numpy as np
 import sounddevice as sd
@@ -36,13 +44,13 @@ import objc
 from AppKit import (
     NSApplication, NSApplicationActivationPolicyAccessory,
     NSWindow, NSBackingStoreBuffered, NSScreen, NSColor,
-    NSTextField, NSFont,
+    NSTextField, NSFont, NSAppearance, NSAnimationContext,
     NSVisualEffectView,
     NSStatusBar, NSMenu, NSMenuItem, NSImage, NSVariableStatusItemLength,
 )
-from Foundation import NSMakeRect, NSObject
+from Foundation import NSMakeRect, NSObject, NSTimer, NSRunLoop, NSRunLoopCommonModes
 from Quartz import (
-    CALayer, CABasicAnimation, CAMediaTimingFunction,
+    CALayer, CABasicAnimation, CAMediaTimingFunction, CATransaction,
     kCAMediaTimingFunctionEaseInEaseOut,
 )
 from PyObjCTools import AppHelper
@@ -51,11 +59,13 @@ NS_BORDERLESS = 0
 NS_FLOATING_LEVEL = 3
 NS_LEVEL_OVERLAY = NS_FLOATING_LEVEL + 2
 NS_COLLECTION_ALL_SPACES = 1 << 0
-NS_VFX_MATERIAL_POPOVER = 6
+NS_VFX_MATERIAL_HUD = 13
 NS_VFX_BLEND_BEHIND = 0
 NS_VFX_STATE_ACTIVE = 1
 NS_TEXT_ALIGN_LEFT = 0
+NS_TEXT_ALIGN_RIGHT = 1
 NS_FONT_WEIGHT_MEDIUM = 0.23
+NS_FONT_WEIGHT_SEMIBOLD = 0.3
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v2")
 SAMPLE_RATE = 16000
@@ -67,11 +77,17 @@ SILENCE_DURATION = 1.5
 MIN_RECORD_DURATION = 0.3
 MAX_RECORD_DURATION = 180
 MAX_CONTINUOUS_DURATION = 20 * 60   # continuous mode hard cap → auto-stop
+MODEL_LOAD_TIMEOUT = 900            # model load/download wedged → respawn
 TRANSCRIBE_TIMEOUT = 120            # transcription wedged → respawn
 TAP_STUCK_TIMEOUT = 8               # a tap handler wedged → respawn
 AUDIO_STALL_TIMEOUT = 10            # recording but callbacks stopped → recover
 STOP_DEADLINE = 5                   # stream teardown hung this long → abandon it
 IDLE_RESTART_AFTER = 30             # wedged streams pending → respawn once idle
+MAIN_LOOP_STALL = 30                # AppKit main loop frozen → respawn
+LOG_TRIM_OVER = 10 * 2**20          # daemon.log beyond this at startup → trim
+LOG_TRIM_KEEP = 2 * 2**20
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Input device preference. Override with PARAKEET_INPUT_DEVICE (name substring or index).
 # Otherwise prefer built-in MacBook Pro mic over phone / bluetooth that can silently drop.
@@ -121,6 +137,45 @@ def hard_exit(reason: str):
     os._exit(1)
 
 
+def trim_log():
+    """Keep daemon.log bounded. launchd opens our stdout/stderr O_APPEND, so
+    truncating in place is safe — subsequent writes land at the new end."""
+    path = os.path.join(BASE_DIR, "daemon.log")
+    try:
+        if os.path.getsize(path) <= LOG_TRIM_OVER:
+            return
+        with open(path, "rb+") as f:
+            f.seek(-LOG_TRIM_KEEP, os.SEEK_END)
+            tail = f.read()
+            tail = tail[tail.find(b"\n") + 1:]
+            f.seek(0)
+            f.write(b"[older log trimmed]\n" + tail)
+            f.truncate()
+        log.info(f"trimmed daemon.log to ~{LOG_TRIM_KEEP >> 20}MB")
+    except OSError:
+        pass
+
+
+_lock_handle = None  # module-level: the flock lives as long as the process
+
+
+def acquire_single_instance_lock():
+    """Two instances means doubled hotkey handling and doubled paste. Refuse
+    to run alongside another copy (e.g. a manual `uv run` next to launchd)."""
+    global _lock_handle
+    _lock_handle = open(os.path.join(BASE_DIR, ".daemon.lock"), "w")
+    try:
+        fcntl.flock(_lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # Sleep before exiting so a misconfigured double launchd job can't
+        # spin at full speed; launchd also throttles respawns.
+        log.error("another instance holds .daemon.lock; exiting in 10s")
+        time.sleep(10)
+        os._exit(0)
+    _lock_handle.write(str(os.getpid()))
+    _lock_handle.flush()
+
+
 def run_with_deadline(fn, timeout: float, desc: str):
     """Run fn on a throwaway thread; if it hangs past timeout, hard-exit.
     Protects against PortAudio calls that can deadlock and never return."""
@@ -140,20 +195,28 @@ def run_with_deadline(fn, timeout: float, desc: str):
 
 
 class Overlay:
-    """Bottom-center floating pill that shows recording/transcribing state."""
-    WIDTH = 200
-    HEIGHT = 36
+    """Bottom-center floating pill: glowing state dot, live waveform driven by
+    real mic levels, and a monospaced elapsed-time readout. Dark glass in any
+    system theme; fades in/out. All UI work happens on the AppKit main thread;
+    `update` and `push_level` are safe from any thread."""
+
+    WIDTH = 270
+    HEIGHT = 44
     BOTTOM_MARGIN = 80
-    DOT_SIZE = 8
-    DOT_X = 14
-    LABEL_GAP = 9
+    DOT_SIZE = 9
+    DOT_X = 16
+    LABEL_W = 96
+    N_BARS = 16
+    BAR_W = 2.5
+    BAR_GAP = 2.0
+    BAR_MIN_H = 3.0
+    BAR_MAX_H = 20.0
+    TIMER_W = 42
+    LEVEL_FULL = 0.09   # rms mapped to a full-height bar
+    TICK = 1.0 / 20
 
     def __init__(self):
-        screen = NSScreen.mainScreen().visibleFrame()
-        x = screen.origin.x + (screen.size.width - self.WIDTH) / 2
-        y = screen.origin.y + self.BOTTOM_MARGIN
-        rect = NSMakeRect(x, y, self.WIDTH, self.HEIGHT)
-
+        rect = NSMakeRect(0, 0, self.WIDTH, self.HEIGHT)
         win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             rect, NS_BORDERLESS, NSBackingStoreBuffered, False,
         )
@@ -167,56 +230,247 @@ class Overlay:
         blur = NSVisualEffectView.alloc().initWithFrame_(
             NSMakeRect(0, 0, self.WIDTH, self.HEIGHT)
         )
-        blur.setMaterial_(NS_VFX_MATERIAL_POPOVER)
+        blur.setMaterial_(NS_VFX_MATERIAL_HUD)
         blur.setBlendingMode_(NS_VFX_BLEND_BEHIND)
         blur.setState_(NS_VFX_STATE_ACTIVE)
+        # Force the dark HUD look on light desktops too.
+        dark = NSAppearance.appearanceNamed_("NSAppearanceNameVibrantDark")
+        if dark is not None:
+            blur.setAppearance_(dark)
         blur.setWantsLayer_(True)
         blur_layer = blur.layer()
         blur_layer.setCornerRadius_(self.HEIGHT / 2)
         blur_layer.setMasksToBounds_(True)
         blur_layer.setBorderWidth_(0.5)
         blur_layer.setBorderColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.10).CGColor()
+            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14).CGColor()
         )
 
-        # Status dot (CALayer)
+        # Status dot with a soft glow
         dot = CALayer.layer()
         dot_y = (self.HEIGHT - self.DOT_SIZE) / 2
         dot.setFrame_(NSMakeRect(self.DOT_X, dot_y, self.DOT_SIZE, self.DOT_SIZE))
         dot.setCornerRadius_(self.DOT_SIZE / 2)
-        dot.setBackgroundColor_(NSColor.systemRedColor().CGColor())
+        dot.setShadowOpacity_(0.9)
+        dot.setShadowRadius_(5.0)
+        dot.setShadowOffset_((0.0, 0.0))
+        self._set_dot_color(dot, NSColor.systemRedColor())
         blur_layer.addSublayer_(dot)
 
-        # Label
-        label_x = self.DOT_X + self.DOT_SIZE + self.LABEL_GAP
-        label_w = self.WIDTH - label_x - 14
+        # State label
+        label_x = self.DOT_X + self.DOT_SIZE + 10
         label = NSTextField.alloc().initWithFrame_(
-            NSMakeRect(label_x, (self.HEIGHT - 16) / 2 - 1, label_w, 16)
+            NSMakeRect(label_x, (self.HEIGHT - 17) / 2 - 1, self.LABEL_W, 17)
         )
-        label.setBezeled_(False)
-        label.setDrawsBackground_(False)
-        label.setEditable_(False)
-        label.setSelectable_(False)
+        for f in (label,):
+            f.setBezeled_(False)
+            f.setDrawsBackground_(False)
+            f.setEditable_(False)
+            f.setSelectable_(False)
         label.setAlignment_(NS_TEXT_ALIGN_LEFT)
-        label.setTextColor_(
-            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.92)
-        )
-        label.setFont_(
-            NSFont.systemFontOfSize_weight_(13.0, NS_FONT_WEIGHT_MEDIUM)
-        )
+        label.setTextColor_(NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.95))
+        label.setFont_(NSFont.systemFontOfSize_weight_(13.0, NS_FONT_WEIGHT_SEMIBOLD))
         blur.addSubview_(label)
 
+        # Waveform bars (rolling level history, newest on the right)
+        bars_x = label_x + self.LABEL_W + 6
+        self.bars = []
+        for i in range(self.N_BARS):
+            bar = CALayer.layer()
+            x = bars_x + i * (self.BAR_W + self.BAR_GAP)
+            bar.setFrame_(NSMakeRect(
+                x, (self.HEIGHT - self.BAR_MIN_H) / 2, self.BAR_W, self.BAR_MIN_H))
+            bar.setCornerRadius_(self.BAR_W / 2)
+            bar.setBackgroundColor_(
+                NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.85).CGColor())
+            blur_layer.addSublayer_(bar)
+            self.bars.append(bar)
+
+        # Elapsed-time readout
+        timer_label = NSTextField.alloc().initWithFrame_(
+            NSMakeRect(self.WIDTH - 14 - self.TIMER_W,
+                       (self.HEIGHT - 16) / 2 - 1, self.TIMER_W, 16)
+        )
+        for f in (timer_label,):
+            f.setBezeled_(False)
+            f.setDrawsBackground_(False)
+            f.setEditable_(False)
+            f.setSelectable_(False)
+        timer_label.setAlignment_(NS_TEXT_ALIGN_RIGHT)
+        timer_label.setTextColor_(NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.55))
+        timer_label.setFont_(
+            NSFont.monospacedDigitSystemFontOfSize_weight_(12.0, NS_FONT_WEIGHT_MEDIUM))
+        blur.addSubview_(timer_label)
+
         win.setContentView_(blur)
+        win.setAlphaValue_(0.0)
 
         self.window = win
         self.label = label
+        self.timer_label = timer_label
         self.dot = dot
 
-    def _start_pulse(self):
+        self._mode = "idle"
+        self._rec_started = None
+        self._levels = deque(maxlen=64)   # producer: audio thread
+        self._hist = deque([0.0] * self.N_BARS, maxlen=self.N_BARS)
+        self._last_norm = 0.0
+        self._tick_timer = None
+        self._vis_gen = 0                 # cancels stale fade-out orderOuts
+
+        # Watchdog heartbeat: proves the AppKit main loop is alive.
+        self.heartbeat = time.time()
+
+        def _beat(_timer):
+            self.heartbeat = time.time()
+
+        beat = NSTimer.timerWithTimeInterval_repeats_block_(1.0, True, _beat)
+        # Common modes so the heartbeat (and bars) keep running while the
+        # status-bar menu is open — default-mode timers pause there.
+        NSRunLoop.mainRunLoop().addTimer_forMode_(beat, NSRunLoopCommonModes)
+        self._beat_timer = beat
+
+    # -- thread-safe entry points ---------------------------------------
+
+    def update(self, state: str):
+        """Called from any thread; marshals to main thread."""
+        AppHelper.callAfter(self._apply_state, state)
+
+    def push_level(self, rms: float):
+        """Called from the audio callback thread; deque append is atomic."""
+        self._levels.append(rms)
+
+    # -- main-thread internals -------------------------------------------
+
+    def _set_dot_color(self, dot, color):
+        dot.setBackgroundColor_(color.CGColor())
+        dot.setShadowColor_(color.CGColor())
+
+    def _apply_state(self, state: str):
+        try:
+            if state == "recording":
+                self._show("Listening", NSColor.systemRedColor())
+            elif state == "continuous":
+                self._show("Continuous", NSColor.systemRedColor())
+            elif state == "transcribing":
+                self._show_transcribing()
+            else:
+                self._hide()
+        except Exception:
+            log.exception("overlay state update failed")
+
+    def _position(self):
+        screen = NSScreen.mainScreen()
+        if screen is None:
+            return
+        vf = screen.visibleFrame()
+        x = vf.origin.x + (vf.size.width - self.WIDTH) / 2
+        y = vf.origin.y + self.BOTTOM_MARGIN
+        self.window.setFrameOrigin_((x, y))
+
+    def _show(self, message, dot_color):
+        if self._rec_started is None:
+            self._rec_started = time.time()
+            self._levels.clear()
+            self._hist.extend([0.0] * self.N_BARS)
+            self._last_norm = 0.0
+            self._set_timer_text(0.0)
+        self._mode = "recording"
+        self.label.setStringValue_(message)
+        self._set_dot_color(self.dot, dot_color)
+        self._start_pulse()
+        self._stop_wave()
+        self._ensure_tick_timer()
+        self._fade_in()
+
+    def _show_transcribing(self):
+        if self._rec_started is not None:
+            self._set_timer_text(time.time() - self._rec_started)  # freeze
+            self._rec_started = None
+        self._mode = "transcribing"
+        self.label.setStringValue_("Transcribing…")
+        self._set_dot_color(self.dot, NSColor.systemOrangeColor())
+        self._start_pulse(duration=1.1)
+        self._start_wave()
+        self._fade_in()
+
+    def _hide(self):
+        self._mode = "idle"
+        self._rec_started = None
+        if self._tick_timer is not None:
+            self._tick_timer.invalidate()
+            self._tick_timer = None
+        self._vis_gen += 1
+        gen = self._vis_gen
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.currentContext().setDuration_(0.2)
+        self.window.animator().setAlphaValue_(0.0)
+        NSAnimationContext.endGrouping()
+
+        def _order_out(_timer):
+            if self._vis_gen == gen:
+                self._stop_pulse()
+                self._stop_wave()
+                self.window.orderOut_(None)
+
+        t = NSTimer.timerWithTimeInterval_repeats_block_(0.25, False, _order_out)
+        NSRunLoop.mainRunLoop().addTimer_forMode_(t, NSRunLoopCommonModes)
+
+    def _fade_in(self):
+        self._vis_gen += 1
+        if not self.window.isVisible():
+            self._position()
+            self.window.setAlphaValue_(0.0)
+        self.window.orderFrontRegardless()
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.currentContext().setDuration_(0.16)
+        self.window.animator().setAlphaValue_(1.0)
+        NSAnimationContext.endGrouping()
+
+    def _ensure_tick_timer(self):
+        if self._tick_timer is not None:
+            return
+        t = NSTimer.timerWithTimeInterval_repeats_block_(self.TICK, True, self._tick)
+        NSRunLoop.mainRunLoop().addTimer_forMode_(t, NSRunLoopCommonModes)
+        self._tick_timer = t
+
+    def _tick(self, _timer):
+        try:
+            if self._mode != "recording":
+                return
+            # Drain fresh levels; decay gently when the mic goes quiet so the
+            # waveform relaxes instead of snapping flat.
+            norm = self._last_norm * 0.6
+            while self._levels:
+                rms = self._levels.popleft()
+                norm = max(norm, min(1.0, (max(rms, 0.0) / self.LEVEL_FULL) ** 0.5))
+            self._last_norm = norm
+            self._hist.append(norm)
+            self._render_bars()
+            if self._rec_started is not None:
+                self._set_timer_text(time.time() - self._rec_started)
+        except Exception:
+            log.exception("overlay tick failed")
+
+    def _render_bars(self):
+        CATransaction.begin()
+        CATransaction.setAnimationDuration_(self.TICK * 1.6)
+        for bar, norm in zip(self.bars, self._hist):
+            h = self.BAR_MIN_H + norm * (self.BAR_MAX_H - self.BAR_MIN_H)
+            frame = bar.frame()
+            bar.setFrame_(NSMakeRect(
+                frame.origin.x, (self.HEIGHT - h) / 2, self.BAR_W, h))
+        CATransaction.commit()
+
+    def _set_timer_text(self, elapsed: float):
+        secs = max(0, int(elapsed))
+        self.timer_label.setStringValue_(f"{secs // 60}:{secs % 60:02d}")
+
+    def _start_pulse(self, duration=0.7):
         anim = CABasicAnimation.animationWithKeyPath_("opacity")
         anim.setFromValue_(1.0)
         anim.setToValue_(0.35)
-        anim.setDuration_(0.7)
+        anim.setDuration_(duration)
         anim.setAutoreverses_(True)
         anim.setRepeatCount_(1e9)
         anim.setTimingFunction_(
@@ -229,29 +483,33 @@ class Overlay:
         self.dot.removeAnimationForKey_("pulse")
         self.dot.setOpacity_(1.0)
 
-    def _show(self, message, dot_color, pulse):
-        self.label.setStringValue_(message)
-        self.dot.setBackgroundColor_(dot_color.CGColor())
-        if pulse:
-            self._start_pulse()
-        else:
-            self._stop_pulse()
-        self.window.orderFrontRegardless()
+    def _start_wave(self):
+        """Phase-shifted breathing bars while the model chews on the audio."""
+        CATransaction.begin()
+        CATransaction.setAnimationDuration_(0.15)
+        for bar in self.bars:
+            frame = bar.frame()
+            h = 13.0
+            bar.setFrame_(NSMakeRect(
+                frame.origin.x, (self.HEIGHT - h) / 2, self.BAR_W, h))
+        CATransaction.commit()
+        for i, bar in enumerate(self.bars):
+            anim = CABasicAnimation.animationWithKeyPath_("transform.scale.y")
+            anim.setFromValue_(1.0)
+            anim.setToValue_(0.25)
+            anim.setDuration_(0.5)
+            anim.setAutoreverses_(True)
+            anim.setRepeatCount_(1e9)
+            anim.setTimeOffset_(i * 0.07)
+            anim.setTimingFunction_(
+                CAMediaTimingFunction.functionWithName_(kCAMediaTimingFunctionEaseInEaseOut)
+            )
+            bar.removeAnimationForKey_("wave")
+            bar.addAnimation_forKey_(anim, "wave")
 
-    def _hide(self):
-        self._stop_pulse()
-        self.window.orderOut_(None)
-
-    def update(self, state: str):
-        """Called from any thread; marshals to main thread."""
-        if state == "recording":
-            AppHelper.callAfter(self._show, "Listening", NSColor.systemRedColor(), True)
-        elif state == "continuous":
-            AppHelper.callAfter(self._show, "Listening · continuous", NSColor.systemRedColor(), True)
-        elif state == "transcribing":
-            AppHelper.callAfter(self._show, "Transcribing", NSColor.systemYellowColor(), False)
-        else:
-            AppHelper.callAfter(self._hide)
+    def _stop_wave(self):
+        for bar in self.bars:
+            bar.removeAnimationForKey_("wave")
 
 
 class StatusMenu(NSObject):
@@ -310,8 +568,9 @@ class StatusMenu(NSObject):
 
 
 class Dictator:
-    def __init__(self, on_state=lambda _s: None):
+    def __init__(self, on_state=lambda _s: None, on_level=lambda _l: None):
         self.on_state = on_state
+        self.on_level = on_level
         self.lock = threading.Lock()
         self.state = "IDLE"  # IDLE | SINGLE | CONTINUOUS
         self.last_tap_time = 0.0
@@ -324,19 +583,35 @@ class Dictator:
         self.chunks: list[np.ndarray] = []
         self.stream: sd.InputStream | None = None
         self.model = None
+        self._cb_seen = False
+        self._cb_err = False
 
         # MLX GPU streams are thread-local; load the model and run all
         # transcription on the same dedicated worker thread.
         self.work_q: queue.Queue = queue.Queue()
         self._ready = threading.Event()
         threading.Thread(target=self._worker_loop, daemon=True).start()
-        self._ready.wait()
+        # A load that neither finishes nor raises (hung download, wedged GPU
+        # init) would otherwise park us here forever with launchd fooled by a
+        # "healthy" process.
+        if not self._ready.wait(MODEL_LOAD_TIMEOUT):
+            hard_exit(f"model load hung > {MODEL_LOAD_TIMEOUT}s")
 
     def _worker_loop(self):
-        mx.set_default_device(mx.gpu)
-        log.info(f"Loading {MODEL_ID} (first run downloads ~600MB)...")
-        self.model = from_pretrained(MODEL_ID)
-        stats_conn = stats.connect()  # sqlite conns are thread-bound
+        try:
+            mx.set_default_device(mx.gpu)
+            log.info(f"Loading {MODEL_ID} (first run downloads ~600MB)...")
+            self.model = from_pretrained(MODEL_ID)
+        except Exception:
+            # Exit rather than strand __init__ on _ready with launchd seeing
+            # a "healthy" process; KeepAlive restarts us.
+            log.exception("model load failed; exiting for launchd restart")
+            os._exit(1)
+        try:
+            stats_conn = stats.connect()  # sqlite conns are thread-bound
+        except Exception:
+            log.exception("stats.db unavailable; continuing without stats")
+            stats_conn = None
         log.info("Ready. Tap right ⌘ to dictate; hold 3s for kill switch.")
         self._ready.set()
         while True:
@@ -351,23 +626,32 @@ class Dictator:
                 self.on_state("idle")
 
     def _audio_cb(self, gen, indata, frames, time_info, status):
-        if gen != self.gen:
-            return  # zombie callback from an abandoned stream
-        if status:
-            log.warning(f"audio status: {status}")
-        self.last_cb = time.time()
-        if not self._cb_seen:
-            self._cb_seen = True
-            log.info(f"  ↳ audio callback firing ({frames} frames @ {SAMPLE_RATE}Hz)")
-        chunk = indata[:, 0].copy()
-        self.chunks.append(chunk)
-        rms = float(np.sqrt(np.mean(chunk * chunk)))
-        if rms > SILENCE_RMS:
-            self.last_voice = time.time()
+        # A raised exception here makes PortAudio abort the whole stream, so
+        # nothing is allowed to escape.
+        try:
+            if gen != self.gen:
+                return  # zombie callback from an abandoned stream
+            if status:
+                log.warning(f"audio status: {status}")
+            self.last_cb = time.time()
+            if not self._cb_seen:
+                self._cb_seen = True
+                log.info(f"  ↳ audio callback firing ({frames} frames @ {SAMPLE_RATE}Hz)")
+            chunk = indata[:, 0].copy()
+            self.chunks.append(chunk)
+            rms = float(np.sqrt(np.mean(chunk * chunk)))
+            if rms > SILENCE_RMS:
+                self.last_voice = time.time()
+            self.on_level(rms)
+        except Exception:
+            if not self._cb_err:
+                self._cb_err = True
+                log.exception("audio callback failed")
 
     def _start_audio(self):
         self.chunks = []
         self._cb_seen = False
+        self._cb_err = False
         now = time.time()
         self.record_start = now
         self.last_voice = now
@@ -442,10 +726,11 @@ class Dictator:
             log.info(f"({dt:.1f}s, {audio_secs:.1f}s audio) → {text!r}")
             if text:
                 inject_text(text + " ")
-                try:
-                    stats.record(stats_conn, audio_secs, dt, mode, text)
-                except Exception:
-                    log.exception("stats record failed")
+                if stats_conn is not None:
+                    try:
+                        stats.record(stats_conn, audio_secs, dt, mode, text)
+                    except Exception:
+                        log.exception("stats record failed")
         finally:
             try:
                 os.unlink(path)
@@ -555,13 +840,15 @@ class TapDispatcher:
                 self.busy_since = None
 
 
-def watchdog(listener, dispatcher: TapDispatcher, dictator: Dictator):
+def watchdog(listener, dispatcher: TapDispatcher, dictator: Dictator, overlay: Overlay):
     """Independent health check; on any wedge, exit and let launchd respawn."""
     while True:
         time.sleep(1.0)
         now = time.time()
         if not listener.running:
             hard_exit("keyboard listener died")
+        if now - overlay.heartbeat > MAIN_LOOP_STALL:
+            hard_exit(f"AppKit main loop silent > {MAIN_LOOP_STALL}s")
         busy = dispatcher.busy_since
         if busy and now - busy > TAP_STUCK_TIMEOUT:
             hard_exit(f"tap handler stuck > {TAP_STUCK_TIMEOUT}s")
@@ -584,19 +871,37 @@ def watchdog(listener, dispatcher: TapDispatcher, dictator: Dictator):
 
 
 def inject_text(text: str):
-    """Paste text into focused app via clipboard + ⌘V, then restore clipboard."""
+    """Paste text into focused app via clipboard + ⌘V, then restore clipboard.
+    On any failure the dictated text is left ON the clipboard (and the old
+    clipboard is not restored) so it stays recoverable with a manual ⌘V."""
     try:
         old = subprocess.run(["pbpaste"], capture_output=True, timeout=1).stdout
     except Exception:
-        old = b""
-    subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=1)
-    subprocess.run(
-        ["osascript", "-e",
-         'tell application "System Events" to keystroke "v" using command down'],
-        timeout=2,
-    )
+        old = None
+    payload = text.encode("utf-8")
+    for attempt in (1, 2):
+        try:
+            subprocess.run(["pbcopy"], input=payload, timeout=1, check=True)
+            break
+        except Exception:
+            if attempt == 2:
+                log.exception("pbcopy failed twice; dictated text lost")
+                return
+            time.sleep(0.1)
+    try:
+        subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to keystroke "v" using command down'],
+            timeout=2, check=True,
+        )
+    except Exception:
+        log.exception("paste keystroke failed; text left on clipboard — press ⌘V")
+        return
+
     def restore():
         time.sleep(0.6)
+        if old is None:
+            return
         try:
             subprocess.run(["pbcopy"], input=old, timeout=1)
         except Exception:
@@ -605,12 +910,42 @@ def inject_text(text: str):
 
 
 def main():
+    trim_log()
+
     # Set up AppKit app first so the overlay window can be created.
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     overlay = Overlay()
-    dictator = Dictator(on_state=overlay.update)
+
+    # UI preview: cycle overlay states with synthetic mic levels. No model,
+    # no mic, no hotkeys, no instance lock — safe next to the real daemon.
+    if os.environ.get("PARAKEET_UI_PREVIEW"):
+        import math
+
+        def _drive():
+            while True:
+                overlay.update("recording")
+                for t in range(70):
+                    overlay.push_level(abs(math.sin(t / 3.1)) * 0.07 + 0.004)
+                    time.sleep(0.05)
+                overlay.update("continuous")
+                for t in range(50):
+                    overlay.push_level(abs(math.sin(t / 2.3)) * 0.09 + 0.004)
+                    time.sleep(0.05)
+                overlay.update("transcribing")
+                time.sleep(3.0)
+                overlay.update("idle")
+                time.sleep(1.5)
+
+        threading.Thread(target=_drive, daemon=True).start()
+        log.info("UI preview mode: cycling overlay states (ctrl-C to quit)")
+        AppHelper.runEventLoop()
+        return
+
+    acquire_single_instance_lock()
+
+    dictator = Dictator(on_state=overlay.update, on_level=overlay.push_level)
     dispatcher = TapDispatcher(dictator)
     status_menu = StatusMenu.alloc().init()  # noqa: F841 (kept alive by ref)
 
@@ -663,7 +998,7 @@ def main():
     listener.start()
 
     threading.Thread(
-        target=watchdog, args=(listener, dispatcher, dictator), daemon=True
+        target=watchdog, args=(listener, dispatcher, dictator, overlay), daemon=True
     ).start()
 
     # AppKit event loop on main thread (required for any UI updates).

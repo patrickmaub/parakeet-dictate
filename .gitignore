@@ -14,3 +14,4 @@ daemon.log
 stats.db
 stats.db-*
 stats.html
+.daemon.lock
