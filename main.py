@@ -720,9 +720,19 @@ class Dictator:
             sf.write(path, audio, SAMPLE_RATE)
             t0 = time.time()
             result = self.model.transcribe(path)
+            text = (getattr(result, "text", "") or "").strip()
+            if "<unk>" in text:
+                # bf16 encoder blowup → decoder spams <unk>; transient, so a
+                # rerun on the same wav recovers (fp32 would fix it for +1.3GB
+                # resident — not worth it at ~1/200 frequency).
+                log.warning("(<unk> spam detected — retrying transcription)")
+                result = self.model.transcribe(path)
+                text = (getattr(result, "text", "") or "").strip()
+                if "<unk>" in text:
+                    log.warning("(retry still contained <unk>; stripping)")
+                    text = text.replace("<unk>", "").strip()
             dt = time.time() - t0
             audio_secs = len(audio) / SAMPLE_RATE
-            text = (getattr(result, "text", "") or "").strip()
             log.info(f"({dt:.1f}s, {audio_secs:.1f}s audio) → {text!r}")
             if text:
                 inject_text(text + " ")
