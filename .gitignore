@@ -15,3 +15,6 @@ stats.db
 stats.db-*
 stats.html
 .daemon.lock
+
+# Saved dictation audio (private voice recordings)
+recordings/

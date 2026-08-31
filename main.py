@@ -16,6 +16,13 @@ any part (listener, tap handling, audio stream, transcription, or the AppKit
 main loop) wedges. A flock guards against double instances, and a failed or
 hung model load exits instead of leaving a zombie that KeepAlive trusts.
 
+The mic stream is long-lived: it stays open across a burst of dictations (a
+recording just toggles whether audio is kept) and is released only after 2
+minutes idle, so the macOS orange mic indicator turns off between sessions.
+PortAudio stream teardown can deadlock against the CoreAudio HAL, so the old
+close-per-dictation design wedged every few days with taps dead for ~30s;
+teardown now only ever runs while idle, where a wedge self-heals invisibly.
+
 UI preview without loading the model / touching the mic:
   PARAKEET_UI_PREVIEW=1 uv run python main.py
 """
@@ -30,8 +37,29 @@ import logging
 import queue
 from collections import deque
 
+# The model is cached after first download; offline mode skips huggingface.co
+# HEAD requests at every (re)spawn so Ready doesn't wait on the network. Must
+# be set before huggingface_hub is imported (it reads the env at import time);
+# _worker_loop falls back to online if the cache is missing.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# Load our patched PortAudio (vendor/, built from upstream PR #1175) instead
+# of whatever find_library digs up (Homebrew's stock 19.7.0, which has the
+# CoreAudio stop-stream deadlock of issue #1174). sounddevice binds
+# find_library at ITS import time, so the override must precede the import.
+import ctypes.util
+_vendored_pa = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "vendor", "libportaudio.dylib")
+if os.path.exists(_vendored_pa):
+    _orig_find_library = ctypes.util.find_library
+    ctypes.util.find_library = lambda name: (
+        _vendored_pa if name == "portaudio" else _orig_find_library(name))
+
 import numpy as np
 import sounddevice as sd
+
+if os.path.exists(_vendored_pa):
+    ctypes.util.find_library = _orig_find_library
 import soundfile as sf
 import mlx.core as mx
 from pynput import keyboard
@@ -80,7 +108,9 @@ MAX_CONTINUOUS_DURATION = 20 * 60   # continuous mode hard cap → auto-stop
 MODEL_LOAD_TIMEOUT = 900            # model load/download wedged → respawn
 TRANSCRIBE_TIMEOUT = 120            # transcription wedged → respawn
 TAP_STUCK_TIMEOUT = 8               # a tap handler wedged → respawn
-AUDIO_STALL_TIMEOUT = 10            # recording but callbacks stopped → recover
+AUDIO_STALL_TIMEOUT = 10            # stream callbacks stopped → recycle stream
+STREAM_RECYCLE_BACKOFF = 30         # min gap between recycle attempts
+STREAM_IDLE_CLOSE = 120             # idle this long → release mic (orange dot off)
 STOP_DEADLINE = 5                   # stream teardown hung this long → abandon it
 IDLE_RESTART_AFTER = 30             # wedged streams pending → respawn once idle
 MAIN_LOOP_STALL = 30                # AppKit main loop frozen → respawn
@@ -88,6 +118,11 @@ LOG_TRIM_OVER = 10 * 2**20          # daemon.log beyond this at startup → trim
 LOG_TRIM_KEEP = 2 * 2**20
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Every dictation's audio is kept in recordings/ (16-bit wav, ~2MB/min) so a
+# failed transcription or crash never loses a long clip; pruned after 7 days.
+RECORDINGS_DIR = os.path.join(BASE_DIR, "recordings")
+RECORDINGS_KEEP_DAYS = 7
 
 # Input device preference. Override with PARAKEET_INPUT_DEVICE (name substring or index).
 # Otherwise prefer built-in MacBook Pro mic over phone / bluetooth that can silently drop.
@@ -131,10 +166,38 @@ logging.basicConfig(
 log = logging.getLogger("parakeet")
 
 
+_dictator = None    # set in main(); lets hard_exit salvage in-flight audio
+
+
 def hard_exit(reason: str):
-    """Last-resort recovery: log and die; launchd (KeepAlive) respawns us."""
+    """Last-resort recovery: log and die; launchd (KeepAlive) respawns us.
+    A recording caught mid-flight (kill switch, wedged tap) is dumped to
+    recordings/ first so the clip survives the respawn."""
     log.error(f"hard exit → launchd respawn: {reason}")
+    try:
+        d = _dictator
+        if d is not None and d.capturing and d.chunks:
+            os.makedirs(RECORDINGS_DIR, exist_ok=True)
+            path = os.path.join(
+                RECORDINGS_DIR,
+                time.strftime("%Y-%m-%d_%H-%M-%S") + ".crash.wav")
+            sf.write(path, np.concatenate(d.chunks), SAMPLE_RATE, subtype="PCM_16")
+            log.error(f"in-flight audio salvaged to {path}")
+    except Exception:
+        pass
     os._exit(1)
+
+
+def prune_recordings():
+    """Delete saved dictation audio older than RECORDINGS_KEEP_DAYS."""
+    cutoff = time.time() - RECORDINGS_KEEP_DAYS * 86400
+    try:
+        for name in os.listdir(RECORDINGS_DIR):
+            path = os.path.join(RECORDINGS_DIR, name)
+            if name.endswith(".wav") and os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+    except OSError:
+        pass
 
 
 def trim_log():
@@ -577,8 +640,11 @@ class Dictator:
         self.record_start = 0.0
         self.last_voice = 0.0
         self.last_cb = 0.0          # watchdog: last audio callback heard
+        self.last_recycle = 0.0     # watchdog: last stream recycle attempt
+        self.last_activity = time.time()  # last tap or dictation end; idle checks
         self.job_started = None     # watchdog: transcription in flight since
-        self.gen = 0                # recording generation; gates zombie callbacks
+        self.capturing = False      # callback keeps audio only while True
+        self.stream_gen = 0         # gates zombie callbacks from abandoned streams
         self.wedged_streams = 0     # abandoned streams; watchdog clears when idle
         self.chunks: list[np.ndarray] = []
         self.stream: sd.InputStream | None = None
@@ -596,12 +662,25 @@ class Dictator:
         # "healthy" process.
         if not self._ready.wait(MODEL_LOAD_TIMEOUT):
             hard_exit(f"model load hung > {MODEL_LOAD_TIMEOUT}s")
+        try:
+            self._open_stream()
+        except Exception:
+            log.exception("initial stream open failed; will reopen on first tap")
 
     def _worker_loop(self):
         try:
             mx.set_default_device(mx.gpu)
             log.info(f"Loading {MODEL_ID} (first run downloads ~600MB)...")
-            self.model = from_pretrained(MODEL_ID)
+            try:
+                self.model = from_pretrained(MODEL_ID)
+            except Exception:
+                # Cache miss (fresh install or new PARAKEET_MODEL): lift
+                # offline mode and download for real.
+                log.warning("offline model load failed; retrying with network")
+                import huggingface_hub.constants as hf_const
+                os.environ.pop("HF_HUB_OFFLINE", None)
+                hf_const.HF_HUB_OFFLINE = False
+                self.model = from_pretrained(MODEL_ID)
         except Exception:
             # Exit rather than strand __init__ on _ready with launchd seeing
             # a "healthy" process; KeepAlive restarts us.
@@ -615,28 +694,30 @@ class Dictator:
         log.info("Ready. Tap right ⌘ to dictate; hold 3s for kill switch.")
         self._ready.set()
         while True:
-            chunks, mode = self.work_q.get()
+            chunks, mode, started = self.work_q.get()
             self.job_started = time.time()
             try:
-                self._transcribe_and_type(chunks, mode, stats_conn)
+                self._transcribe_and_type(chunks, mode, started, stats_conn)
             except Exception:
                 log.exception("transcribe failed")
             finally:
                 self.job_started = None
                 self.on_state("idle")
 
-    def _audio_cb(self, gen, indata, frames, time_info, status):
+    def _audio_cb(self, sgen, indata, frames, time_info, status):
         # A raised exception here makes PortAudio abort the whole stream, so
         # nothing is allowed to escape.
         try:
-            if gen != self.gen:
+            if sgen != self.stream_gen:
                 return  # zombie callback from an abandoned stream
-            if status:
-                log.warning(f"audio status: {status}")
             self.last_cb = time.time()
             if not self._cb_seen:
                 self._cb_seen = True
                 log.info(f"  ↳ audio callback firing ({frames} frames @ {SAMPLE_RATE}Hz)")
+            if not self.capturing:
+                return
+            if status:
+                log.warning(f"audio status: {status}")
             chunk = indata[:, 0].copy()
             self.chunks.append(chunk)
             rms = float(np.sqrt(np.mean(chunk * chunk)))
@@ -648,39 +729,38 @@ class Dictator:
                 self._cb_err = True
                 log.exception("audio callback failed")
 
-    def _start_audio(self):
-        self.chunks = []
+    def _open_stream(self):
+        """Open the long-lived input stream (at startup, on the first tap
+        after an idle release, or on the recycle path)."""
+        device = _pick_input_device()
+        self.stream_gen += 1
+        sgen = self.stream_gen
         self._cb_seen = False
         self._cb_err = False
-        now = time.time()
-        self.record_start = now
-        self.last_voice = now
-        self.last_cb = now
-        device = _pick_input_device()
-        self.gen += 1
-        gen = self.gen
+        self.last_cb = time.time()
         try:
-            self.stream = sd.InputStream(
+            stream = sd.InputStream(
                 samplerate=SAMPLE_RATE, channels=1, dtype="float32",
                 device=device,
-                callback=lambda *a: self._audio_cb(gen, *a),
+                callback=lambda *a: self._audio_cb(sgen, *a),
             )
-            self.stream.start()
-            log.info(f"  ↳ input stream started (device={device})")
+            stream.start()
         except Exception:
             log.exception(f"failed to start input stream (device={device})")
             self.stream = None
             raise
+        self.stream = stream
+        log.info(f"  ↳ input stream opened (device={device})")
 
-    def _stop_audio(self):
-        """Non-blocking. PortAudio teardown can deadlock against the CoreAudio
-        HAL (that is how the daemon originally got stuck in Listening), so it
-        runs on a throwaway thread; if it wedges we abandon the stream and the
-        watchdog respawns us at the next idle moment to clear the leak. The
-        generation bump means a zombie stream's callbacks are discarded."""
-        stream, self.stream = self.stream, None
-        self.gen += 1
-        if stream is None:
+    def _close_stream(self):
+        """Tear down the stream on a throwaway thread. PortAudio teardown can
+        deadlock against the CoreAudio HAL (that is how the daemon originally
+        got stuck in Listening); if it wedges we abandon it and the watchdog
+        respawns us at the next idle moment to clear the leak. The generation
+        bump means a zombie stream's callbacks are discarded."""
+        old, self.stream = self.stream, None
+        self.stream_gen += 1
+        if old is None:
             return
         done = threading.Event()
 
@@ -688,11 +768,11 @@ class Dictator:
             # abort() over stop(): no buffer-drain wait (the callback already
             # delivered the audio), which is the wait that deadlocks.
             try:
-                stream.abort()
+                old.abort()
             except Exception:
                 log.exception("stream.abort failed")
             try:
-                stream.close()
+                old.close()
             except Exception:
                 log.exception("stream.close failed")
             done.set()
@@ -707,17 +787,77 @@ class Dictator:
         threading.Thread(target=_teardown, daemon=True).start()
         threading.Thread(target=_watch, daemon=True).start()
 
-    def _transcribe_and_type(self, chunks: list[np.ndarray], mode: str, stats_conn):
+    def _recycle_stream(self):
+        self._close_stream()
+        self._open_stream()
+
+    def ensure_stream_alive(self):
+        """Idle-time recovery: if callbacks stopped (device vanished, HAL
+        glitch, wake from sleep), recycle the stream now so the next tap never
+        starts dead. Called from the watchdog; skips if a recording began or
+        the stream was already released on purpose."""
+        with self.lock:
+            if self.state != "IDLE" or self.stream is None:
+                return
+            self.last_recycle = time.time()
+            log.warning("stream silent — recycling it")
+            try:
+                self._recycle_stream()
+            except Exception:
+                log.exception("stream recycle failed; will retry")
+
+    def close_idle_stream(self):
+        """Release the mic between dictation bursts so the macOS orange
+        privacy indicator turns off while idle. Reopened on the next tap."""
+        with self.lock:
+            if self.state != "IDLE" or self.stream is None:
+                return
+            log.info("(idle — releasing mic)")
+            self._close_stream()
+
+    def _start_capture(self):
+        now = time.time()
+        if self.stream is None:
+            self._open_stream()   # released while idle; reopen (~50ms)
+        elif now - self.last_cb > AUDIO_STALL_TIMEOUT:
+            # Stream died and idle recovery hasn't caught it yet; revive it
+            # inline (raises → the tap aborts cleanly, same as a failed open).
+            log.warning("stream dead at tap; recycling before capture")
+            self.last_recycle = now
+            self._recycle_stream()
+        self.chunks = []
+        self.record_start = now
+        self.last_voice = now
+        self.capturing = True
+
+    def _transcribe_and_type(self, chunks: list[np.ndarray], mode: str,
+                             started: float, stats_conn):
         if not chunks:
             return
         audio = np.concatenate(chunks)
         if len(audio) < SAMPLE_RATE * MIN_RECORD_DURATION:
             log.info("(too short, ignored)")
             return
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            path = f.name
+        # Audio goes to disk BEFORE transcribing, and stays there (pruned
+        # after RECORDINGS_KEEP_DAYS): a failed or wedged transcription can
+        # no longer lose a long clip.
+        saved = True
         try:
+            os.makedirs(RECORDINGS_DIR, exist_ok=True)
+            base = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(started))
+            path = os.path.join(RECORDINGS_DIR, base + ".wav")
+            n = 2
+            while os.path.exists(path):
+                path = os.path.join(RECORDINGS_DIR, f"{base}-{n}.wav")
+                n += 1
+            sf.write(path, audio, SAMPLE_RATE, subtype="PCM_16")
+        except Exception:
+            log.exception("could not save recording; falling back to temp file")
+            saved = False
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                path = f.name
             sf.write(path, audio, SAMPLE_RATE)
+        try:
             t0 = time.time()
             result = self.model.transcribe(path)
             text = (getattr(result, "text", "") or "").strip()
@@ -741,11 +881,16 @@ class Dictator:
                         stats.record(stats_conn, audio_secs, dt, mode, text)
                     except Exception:
                         log.exception("stats record failed")
+        except Exception:
+            if saved:
+                log.error(f"transcription failed; audio kept at {path}")
+            raise
         finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            if not saved:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def _silence_watchdog(self):
         while True:
@@ -768,11 +913,12 @@ class Dictator:
     def _stop_locked(self):
         mode = "continuous" if self.state == "CONTINUOUS" else "single"
         self.state = "IDLE"
+        self.capturing = False   # stream stays open; callbacks just discard
+        self.last_activity = time.time()
         chunks = self.chunks
         self.chunks = []
         self.on_state("transcribing")
-        self.work_q.put((chunks, mode))   # queue first: audio survives a bad stop
-        self._stop_audio()
+        self.work_q.put((chunks, mode, self.record_start))
 
     def force_stop(self, reason: str):
         """Recovery stop from the watchdog; hard-exits if the stop hangs."""
@@ -788,12 +934,13 @@ class Dictator:
     def on_tap(self):
         now = time.time()
         with self.lock:
+            self.last_activity = now
             if self.state == "IDLE":
                 log.info("● recording (tap to stop, or wait for silence)")
                 self.state = "SINGLE"
                 self.last_tap_time = now
                 try:
-                    self._start_audio()
+                    self._start_capture()
                 except Exception:
                     self.state = "IDLE"
                     self.on_state("idle")
@@ -842,7 +989,7 @@ class TapDispatcher:
                 try:
                     with self.dictator.lock:
                         self.dictator.state = "IDLE"
-                        self.dictator._stop_audio()
+                        self.dictator.capturing = False
                     self.dictator.on_state("idle")
                 except Exception:
                     log.exception("reset failed")
@@ -873,11 +1020,27 @@ def watchdog(listener, dispatcher: TapDispatcher, dictator: Dictator, overlay: O
             elif state == "CONTINUOUS" and now - dictator.record_start > MAX_CONTINUOUS_DURATION:
                 dictator.force_stop(
                     f"continuous mode hit {MAX_CONTINUOUS_DURATION / 60:.0f} min cap")
-        elif (dictator.wedged_streams and job is None and not busy
-              and now - max(dictator.last_tap_time, dictator.last_cb) > IDLE_RESTART_AFTER):
-            # An abandoned stream leaks a thread and can pin the mic indicator;
-            # respawn now, while it costs nothing (model reload is ~2s warm).
-            hard_exit(f"clearing {dictator.wedged_streams} wedged audio stream(s) while idle")
+        elif job is None and not busy:
+            if (dictator.wedged_streams
+                    and now - dictator.last_activity > IDLE_RESTART_AFTER):
+                # An abandoned stream leaks a thread and can pin the mic
+                # indicator; respawn now, while it costs nothing (model reload
+                # is ~2s warm).
+                hard_exit(f"clearing {dictator.wedged_streams} wedged audio stream(s) while idle")
+            if dictator.stream is not None:
+                if (now - dictator.last_cb > AUDIO_STALL_TIMEOUT
+                        and now - dictator.last_recycle > STREAM_RECYCLE_BACKOFF):
+                    # Stream went silent while idle (sleep/wake, device
+                    # glitch); heal it now so the next tap never starts dead.
+                    # The deadline covers a PortAudio open that hangs.
+                    run_with_deadline(
+                        dictator.ensure_stream_alive, TAP_STUCK_TIMEOUT, "idle stream recycle")
+                elif now - dictator.last_activity > STREAM_IDLE_CLOSE:
+                    # Long idle: release the mic so the orange privacy
+                    # indicator turns off. A wedged teardown here is invisible
+                    # (the respawn above clears it while still idle).
+                    run_with_deadline(
+                        dictator.close_idle_stream, TAP_STUCK_TIMEOUT, "idle stream close")
 
 
 def inject_text(text: str):
@@ -954,8 +1117,11 @@ def main():
         return
 
     acquire_single_instance_lock()
+    prune_recordings()
 
-    dictator = Dictator(on_state=overlay.update, on_level=overlay.push_level)
+    global _dictator
+    dictator = _dictator = Dictator(
+        on_state=overlay.update, on_level=overlay.push_level)
     dispatcher = TapDispatcher(dictator)
     status_menu = StatusMenu.alloc().init()  # noqa: F841 (kept alive by ref)
 
