@@ -1119,6 +1119,15 @@ def main():
     acquire_single_instance_lock()
     prune_recordings()
 
+    def _prune_loop():
+        # Startup-only pruning isn't enough now that the daemon can run for
+        # weeks without a respawn; sweep every 6h so recordings/ stays bounded.
+        while True:
+            time.sleep(6 * 3600)
+            prune_recordings()
+
+    threading.Thread(target=_prune_loop, daemon=True).start()
+
     global _dictator
     dictator = _dictator = Dictator(
         on_state=overlay.update, on_level=overlay.push_level)
