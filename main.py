@@ -7,7 +7,13 @@ Hotkeys (right ⌘ only — left ⌘ is untouched):
   - Hold right ⌘ 3s     → kill switch: hard-exit, launchd respawns us.
 
 Transcribed text is pasted into the focused app via clipboard + ⌘V, and
-recorded in stats.db (see stats.py / the 🎙 menu-bar item).
+recorded in stats.db (see stats.py / the 🎙 menu-bar item). Before pasting we
+ask the accessibility API where the keystroke would land: if nothing editable
+has focus the text is parked on the clipboard and the pill offers a copy
+button instead of firing ⌘V into the void.
+
+The pill also carries a pause/resume button, so a recording can be held
+without ending the dictation.
 
 Reliability design: the pynput listener thread does almost nothing — taps are
 handed to a dispatcher thread, the kill switch fires os._exit() from its own
@@ -75,7 +81,10 @@ from AppKit import (
     NSTextField, NSFont, NSAppearance, NSAnimationContext,
     NSVisualEffectView,
     NSStatusBar, NSMenu, NSMenuItem, NSImage, NSVariableStatusItemLength,
+    NSPanel, NSButton, NSBezierPath, NSEdgeInsetsMake, NSPasteboard,
+    NSPasteboardTypeString,
 )
+import ApplicationServices as AX
 from Foundation import NSMakeRect, NSObject, NSTimer, NSRunLoop, NSRunLoopCommonModes
 from Quartz import (
     CALayer, CABasicAnimation, CAMediaTimingFunction, CATransaction,
@@ -94,6 +103,12 @@ NS_TEXT_ALIGN_LEFT = 0
 NS_TEXT_ALIGN_RIGHT = 1
 NS_FONT_WEIGHT_MEDIUM = 0.23
 NS_FONT_WEIGHT_SEMIBOLD = 0.3
+NS_NONACTIVATING_PANEL = 1 << 7
+NS_IMAGE_RESIZE_STRETCH = 1
+NS_BUTTON_MOMENTARY_CHANGE = 5
+
+# How long the "copied — press ⌘V" pill lingers when we could not paste.
+COPY_PILL_SECONDS = 12
 
 MODEL_ID = os.environ.get("PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v2")
 SAMPLE_RATE = 16000
@@ -257,13 +272,54 @@ def run_with_deadline(fn, timeout: float, desc: str):
         hard_exit(f"{desc} hung > {timeout}s")
 
 
+class OverlayActions(NSObject):
+    """Button target for the overlay pill (AppKit needs a real NSObject)."""
+
+    def initWithOverlay_(self, overlay):
+        self = objc.super(OverlayActions, self).init()
+        if self is None:
+            return None
+        self.overlay = overlay
+        return self
+
+    def togglePause_(self, sender):
+        try:
+            self.overlay.on_pause_toggle()
+        except Exception:
+            log.exception("pause button failed")
+
+    def copyText_(self, sender):
+        try:
+            self.overlay.copy_pending()
+        except Exception:
+            log.exception("copy button failed")
+
+
+def _capsule_mask_image(height: float):
+    """A stretchable capsule used as the visual-effect view's mask, so the
+    blur AND the window shadow follow the pill outline. Without it AppKit
+    shadows/clips the view's rectangular bounds and a faint rectangle shows
+    around the rounded pill."""
+    img = NSImage.alloc().initWithSize_((height, height))
+    img.lockFocus()
+    NSColor.blackColor().set()
+    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+        NSMakeRect(0, 0, height, height), height / 2, height / 2).fill()
+    img.unlockFocus()
+    img.setCapInsets_(NSEdgeInsetsMake(0, height / 2, 0, height / 2))
+    img.setResizingMode_(NS_IMAGE_RESIZE_STRETCH)
+    return img
+
+
 class Overlay:
     """Bottom-center floating pill: glowing state dot, live waveform driven by
-    real mic levels, and a monospaced elapsed-time readout. Dark glass in any
+    real mic levels, a monospaced elapsed-time readout, and a pause/resume
+    button. When a transcription has nowhere to go (no focused text field) the
+    pill switches to a "Copied" state with a copy button. Dark glass in any
     system theme; fades in/out. All UI work happens on the AppKit main thread;
-    `update` and `push_level` are safe from any thread."""
+    `update`, `push_level` and `show_copy` are safe from any thread."""
 
-    WIDTH = 270
+    WIDTH = 306
     HEIGHT = 44
     BOTTOM_MARGIN = 80
     DOT_SIZE = 9
@@ -275,19 +331,26 @@ class Overlay:
     BAR_MIN_H = 3.0
     BAR_MAX_H = 20.0
     TIMER_W = 42
+    BTN_SIZE = 22
     LEVEL_FULL = 0.09   # rms mapped to a full-height bar
     TICK = 1.0 / 20
 
-    def __init__(self):
+    def __init__(self, on_pause_toggle=lambda: None):
+        self.on_pause_toggle = on_pause_toggle
         rect = NSMakeRect(0, 0, self.WIDTH, self.HEIGHT)
-        win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            rect, NS_BORDERLESS, NSBackingStoreBuffered, False,
+        # A non-activating panel: its buttons take clicks WITHOUT stealing key
+        # focus, so the text field we are about to paste into keeps it.
+        win = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            rect, NS_BORDERLESS | NS_NONACTIVATING_PANEL, NSBackingStoreBuffered, False,
         )
         win.setLevel_(NS_LEVEL_OVERLAY)
         win.setOpaque_(False)
         win.setBackgroundColor_(NSColor.clearColor())
-        win.setIgnoresMouseEvents_(True)
+        win.setIgnoresMouseEvents_(False)
         win.setHasShadow_(True)
+        win.setFloatingPanel_(True)
+        win.setBecomesKeyOnlyIfNeeded_(True)
+        win.setHidesOnDeactivate_(False)
         win.setCollectionBehavior_(NS_COLLECTION_ALL_SPACES)
 
         blur = NSVisualEffectView.alloc().initWithFrame_(
@@ -296,6 +359,7 @@ class Overlay:
         blur.setMaterial_(NS_VFX_MATERIAL_HUD)
         blur.setBlendingMode_(NS_VFX_BLEND_BEHIND)
         blur.setState_(NS_VFX_STATE_ACTIVE)
+        blur.setMaskImage_(_capsule_mask_image(self.HEIGHT))
         # Force the dark HUD look on light desktops too.
         dark = NSAppearance.appearanceNamed_("NSAppearanceNameVibrantDark")
         if dark is not None:
@@ -365,6 +429,20 @@ class Overlay:
             NSFont.monospacedDigitSystemFontOfSize_weight_(12.0, NS_FONT_WEIGHT_MEDIUM))
         blur.addSubview_(timer_label)
 
+        self.actions = OverlayActions.alloc().initWithOverlay_(self)
+        btn_y = (self.HEIGHT - self.BTN_SIZE) / 2
+        btn_x = self.WIDTH - 14 - self.TIMER_W - 8 - self.BTN_SIZE
+        pause_btn = self._make_button(
+            NSMakeRect(btn_x, btn_y, self.BTN_SIZE, self.BTN_SIZE),
+            "pause.fill", "Pause", "togglePause:")
+        blur.addSubview_(pause_btn)
+        # The copy button sits where the timer is; only one is ever visible.
+        copy_btn = self._make_button(
+            NSMakeRect(self.WIDTH - 14 - self.BTN_SIZE, btn_y,
+                       self.BTN_SIZE, self.BTN_SIZE),
+            "doc.on.doc", "Copy", "copyText:")
+        blur.addSubview_(copy_btn)
+
         win.setContentView_(blur)
         win.setAlphaValue_(0.0)
 
@@ -372,9 +450,14 @@ class Overlay:
         self.label = label
         self.timer_label = timer_label
         self.dot = dot
+        self.pause_btn = pause_btn
+        self.copy_btn = copy_btn
 
         self._mode = "idle"
         self._rec_started = None
+        self._paused_at = None
+        self._pending_text = None
+        self._copy_gen = 0                # cancels stale copy-pill auto-hides
         self._levels = deque(maxlen=64)   # producer: audio thread
         self._hist = deque([0.0] * self.N_BARS, maxlen=self.N_BARS)
         self._last_norm = 0.0
@@ -393,6 +476,38 @@ class Overlay:
         NSRunLoop.mainRunLoop().addTimer_forMode_(beat, NSRunLoopCommonModes)
         self._beat_timer = beat
 
+    def _make_button(self, frame, symbol, tooltip, action):
+        btn = NSButton.alloc().initWithFrame_(frame)
+        btn.setBordered_(False)
+        btn.setButtonType_(NS_BUTTON_MOMENTARY_CHANGE)
+        btn.setTitle_("")
+        btn.setToolTip_(tooltip)
+        btn.setTarget_(self.actions)
+        btn.setAction_(objc.selector(None, selector=action.encode()))
+        btn.setHidden_(True)
+        self._set_button_symbol(btn, symbol, tooltip)
+        return btn
+
+    def _set_button_symbol(self, btn, symbol, tooltip):
+        img = None
+        try:
+            img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(
+                symbol, tooltip)
+        except Exception:
+            img = None
+        if img is not None:
+            img.setTemplate_(True)
+            btn.setImage_(img)
+            btn.setContentTintColor_(
+                NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.85))
+        else:
+            # Pre-SF-Symbol fallback: draw a glyph instead.
+            btn.setImage_(None)
+            btn.setFont_(NSFont.systemFontOfSize_weight_(11.0, NS_FONT_WEIGHT_SEMIBOLD))
+            btn.setTitle_({"pause.fill": "❙❙", "play.fill": "▶",
+                           "doc.on.doc": "⧉"}.get(symbol, "•"))
+        btn.setToolTip_(tooltip)
+
     # -- thread-safe entry points ---------------------------------------
 
     def update(self, state: str):
@@ -402,6 +517,25 @@ class Overlay:
     def push_level(self, rms: float):
         """Called from the audio callback thread; deque append is atomic."""
         self._levels.append(rms)
+
+    def show_copy(self, text: str, reason: str = ""):
+        """Transcription had nowhere to paste: park it behind a copy button."""
+        AppHelper.callAfter(self._show_copy, text, reason)
+
+    def copy_pending(self):
+        """Main thread (button action): put the parked text on the clipboard."""
+        text = self._pending_text
+        if not text:
+            return
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        pb.setString_forType_(text, NSPasteboardTypeString)
+        self.label.setStringValue_("Copied ✓")
+        self._copy_gen += 1
+        gen = self._copy_gen
+        t = NSTimer.timerWithTimeInterval_repeats_block_(1.2, False, lambda _t: (
+            self._hide() if self._copy_gen == gen else None))
+        NSRunLoop.mainRunLoop().addTimer_forMode_(t, NSRunLoopCommonModes)
 
     # -- main-thread internals -------------------------------------------
 
@@ -415,6 +549,8 @@ class Overlay:
                 self._show("Listening", NSColor.systemRedColor())
             elif state == "continuous":
                 self._show("Continuous", NSColor.systemRedColor())
+            elif state == "paused":
+                self._show_paused()
             elif state == "transcribing":
                 self._show_transcribing()
             else:
@@ -431,35 +567,104 @@ class Overlay:
         y = vf.origin.y + self.BOTTOM_MARGIN
         self.window.setFrameOrigin_((x, y))
 
+    def _show_bars(self, visible: bool):
+        for bar in self.bars:
+            bar.setHidden_(not visible)
+
     def _show(self, message, dot_color):
+        resuming = self._mode == "paused"
         if self._rec_started is None:
             self._rec_started = time.time()
             self._levels.clear()
             self._hist.extend([0.0] * self.N_BARS)
             self._last_norm = 0.0
             self._set_timer_text(0.0)
+        elif resuming and self._paused_at is not None:
+            self._rec_started += time.time() - self._paused_at
+        self._paused_at = None
+        self._pending_text = None
         self._mode = "recording"
         self.label.setStringValue_(message)
         self._set_dot_color(self.dot, dot_color)
+        self._show_bars(True)
+        self.timer_label.setHidden_(False)
+        self.copy_btn.setHidden_(True)
+        self.pause_btn.setHidden_(False)
+        self._set_button_symbol(self.pause_btn, "pause.fill", "Pause")
         self._start_pulse()
         self._stop_wave()
         self._ensure_tick_timer()
         self._fade_in()
 
+    def _show_paused(self):
+        if self._mode != "paused":
+            self._paused_at = time.time()
+        self._mode = "paused"
+        self.label.setStringValue_("Paused")
+        self._set_dot_color(self.dot, NSColor.systemYellowColor())
+        self._show_bars(True)
+        self.timer_label.setHidden_(False)
+        self.copy_btn.setHidden_(True)
+        self.pause_btn.setHidden_(False)
+        self._set_button_symbol(self.pause_btn, "play.fill", "Resume")
+        self._stop_pulse()
+        self._stop_wave()
+        self._fade_in()
+
     def _show_transcribing(self):
         if self._rec_started is not None:
+            if self._paused_at is not None:
+                self._rec_started += time.time() - self._paused_at
+                self._paused_at = None
             self._set_timer_text(time.time() - self._rec_started)  # freeze
             self._rec_started = None
         self._mode = "transcribing"
         self.label.setStringValue_("Transcribing…")
         self._set_dot_color(self.dot, NSColor.systemOrangeColor())
+        self._show_bars(True)
+        self.timer_label.setHidden_(False)
+        self.pause_btn.setHidden_(True)
+        self.copy_btn.setHidden_(True)
         self._start_pulse(duration=1.1)
         self._start_wave()
         self._fade_in()
 
+    def _show_copy(self, text: str, reason: str = ""):
+        self._mode = "copy"
+        self._rec_started = None
+        self._paused_at = None
+        self._pending_text = text
+        if self._tick_timer is not None:
+            self._tick_timer.invalidate()
+            self._tick_timer = None
+        self.label.setStringValue_("Press ⌘V")
+        self._set_dot_color(self.dot, NSColor.systemBlueColor())
+        self._show_bars(False)
+        self.timer_label.setHidden_(True)
+        self.pause_btn.setHidden_(True)
+        self.copy_btn.setHidden_(False)
+        self._stop_pulse()
+        self._stop_wave()
+        self._fade_in()
+        log.info(f"(no paste target{': ' + reason if reason else ''} — "
+                 f"text left on clipboard)")
+        self._copy_gen += 1
+        gen = self._copy_gen
+
+        def _expire(_timer):
+            if self._copy_gen == gen and self._mode == "copy":
+                self._hide()
+
+        t = NSTimer.timerWithTimeInterval_repeats_block_(
+            COPY_PILL_SECONDS, False, _expire)
+        NSRunLoop.mainRunLoop().addTimer_forMode_(t, NSRunLoopCommonModes)
+
     def _hide(self):
         self._mode = "idle"
         self._rec_started = None
+        self._paused_at = None
+        self._pending_text = None
+        self._copy_gen += 1
         if self._tick_timer is not None:
             self._tick_timer.invalidate()
             self._tick_timer = None
@@ -485,6 +690,7 @@ class Overlay:
             self._position()
             self.window.setAlphaValue_(0.0)
         self.window.orderFrontRegardless()
+        self.window.invalidateShadow()
         NSAnimationContext.beginGrouping()
         NSAnimationContext.currentContext().setDuration_(0.16)
         self.window.animator().setAlphaValue_(1.0)
@@ -631,9 +837,12 @@ class StatusMenu(NSObject):
 
 
 class Dictator:
-    def __init__(self, on_state=lambda _s: None, on_level=lambda _l: None):
+    def __init__(self, on_state=lambda _s: None, on_level=lambda _l: None,
+                 on_copy=lambda _t, _r: None):
         self.on_state = on_state
         self.on_level = on_level
+        self.on_copy = on_copy
+        self._copy_shown = False   # copy pill is up; don't hide it with "idle"
         self.lock = threading.Lock()
         self.state = "IDLE"  # IDLE | SINGLE | CONTINUOUS
         self.last_tap_time = 0.0
@@ -644,6 +853,7 @@ class Dictator:
         self.last_activity = time.time()  # last tap or dictation end; idle checks
         self.job_started = None     # watchdog: transcription in flight since
         self.capturing = False      # callback keeps audio only while True
+        self.paused = False         # pause button: keep the session, drop audio
         self.stream_gen = 0         # gates zombie callbacks from abandoned streams
         self.wedged_streams = 0     # abandoned streams; watchdog clears when idle
         self.chunks: list[np.ndarray] = []
@@ -696,13 +906,15 @@ class Dictator:
         while True:
             chunks, mode, started = self.work_q.get()
             self.job_started = time.time()
+            self._copy_shown = False
             try:
                 self._transcribe_and_type(chunks, mode, started, stats_conn)
             except Exception:
                 log.exception("transcribe failed")
             finally:
                 self.job_started = None
-                self.on_state("idle")
+                if not self._copy_shown:
+                    self.on_state("idle")
 
     def _audio_cb(self, sgen, indata, frames, time_info, status):
         # A raised exception here makes PortAudio abort the whole stream, so
@@ -716,6 +928,8 @@ class Dictator:
                 log.info(f"  ↳ audio callback firing ({frames} frames @ {SAMPLE_RATE}Hz)")
             if not self.capturing:
                 return
+            if self.paused:
+                return   # pause button held: session alive, audio discarded
             if status:
                 log.warning(f"audio status: {status}")
             chunk = indata[:, 0].copy()
@@ -828,6 +1042,7 @@ class Dictator:
         self.chunks = []
         self.record_start = now
         self.last_voice = now
+        self.paused = False
         self.capturing = True
 
     def _transcribe_and_type(self, chunks: list[np.ndarray], mode: str,
@@ -875,7 +1090,18 @@ class Dictator:
             audio_secs = len(audio) / SAMPLE_RATE
             log.info(f"({dt:.1f}s, {audio_secs:.1f}s audio) → {text!r}")
             if text:
-                inject_text(text + " ")
+                verdict, reason = focused_text_target()
+                log.info(f"  ↳ paste target: {verdict} ({reason})")
+                if verdict == "none":
+                    # Nothing would have received the ⌘V — park the text on the
+                    # clipboard and show the copy pill instead of dropping it.
+                    copy_to_clipboard(text)
+                    self._copy_shown = True
+                    self.on_copy(text, reason)
+                elif not inject_text(text + " ",
+                                     restore_clipboard=(verdict == "text")):
+                    self._copy_shown = True
+                    self.on_copy(text, f"paste failed ({reason})")
                 if stats_conn is not None:
                     try:
                         stats.record(stats_conn, audio_secs, dt, mode, text)
@@ -899,6 +1125,12 @@ class Dictator:
                 if self.state != "SINGLE":
                     return
                 now = time.time()
+                if self.paused:
+                    # Paused time counts toward neither the silence timeout
+                    # nor the max-duration cap.
+                    self.record_start += 0.1
+                    self.last_voice = now
+                    continue
                 elapsed = now - self.record_start
                 quiet_for = now - self.last_voice
                 if elapsed > MAX_RECORD_DURATION:
@@ -914,11 +1146,27 @@ class Dictator:
         mode = "continuous" if self.state == "CONTINUOUS" else "single"
         self.state = "IDLE"
         self.capturing = False   # stream stays open; callbacks just discard
+        self.paused = False
         self.last_activity = time.time()
         chunks = self.chunks
         self.chunks = []
         self.on_state("transcribing")
         self.work_q.put((chunks, mode, self.record_start))
+
+    def toggle_pause(self):
+        """Overlay pause/resume button. No-op unless a recording is running."""
+        with self.lock:
+            if self.state == "IDLE":
+                return
+            self.paused = not self.paused
+            if self.paused:
+                log.info("‖ paused")
+                self.on_state("paused")
+            else:
+                log.info("● resumed")
+                self.last_voice = time.time()
+                self.on_state(
+                    "continuous" if self.state == "CONTINUOUS" else "recording")
 
     def force_stop(self, reason: str):
         """Recovery stop from the watchdog; hard-exits if the stop hangs."""
@@ -1043,24 +1291,74 @@ def watchdog(listener, dispatcher: TapDispatcher, dictator: Dictator, overlay: O
                         dictator.close_idle_stream, TAP_STUCK_TIMEOUT, "idle stream close")
 
 
-def inject_text(text: str):
-    """Paste text into focused app via clipboard + ⌘V, then restore clipboard.
-    On any failure the dictated text is left ON the clipboard (and the old
-    clipboard is not restored) so it stays recoverable with a manual ⌘V."""
+# Roles that are unambiguously an editable text destination.
+AX_TEXT_ROLES = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
+# Roles that tell us nothing either way (web views, Electron, inaccessible
+# apps). We still paste into these — only a definite "no text field here"
+# diverts to the clipboard pill.
+AX_VAGUE_ROLES = {"AXWebArea", "AXGroup", "AXScrollArea", "AXUnknown", "", None}
+AX_ERR_CANNOT_COMPLETE = -25204
+
+
+def focused_text_target():
+    """Where would a ⌘V land right now? Returns (verdict, reason) with verdict
+    one of "text" (a real editable field has focus), "none" (something has
+    focus and it definitely is not editable, or nothing has focus at all), or
+    "unknown" (the app doesn't expose enough over the accessibility API).
+    Only "none" diverts the transcription to the clipboard pill, so an app we
+    can't inspect behaves exactly as it did before."""
     try:
-        old = subprocess.run(["pbpaste"], capture_output=True, timeout=1).stdout
+        sw = AX.AXUIElementCreateSystemWide()
+        err, el = AX.AXUIElementCopyAttributeValue(
+            sw, AX.kAXFocusedUIElementAttribute, None)
+        if err == AX_ERR_CANNOT_COMPLETE:
+            return "unknown", f"ax cannot complete ({err})"
+        if err != 0 or el is None:
+            return "none", f"no focused element (ax {err})"
+        _, role = AX.AXUIElementCopyAttributeValue(el, AX.kAXRoleAttribute, None)
+        if role in AX_TEXT_ROLES:
+            return "text", role
+        serr, settable = AX.AXUIElementIsAttributeSettable(
+            el, AX.kAXValueAttribute, None)
+        if serr == 0 and settable:
+            return "text", f"{role} (settable value)"
+        if role in AX_VAGUE_ROLES:
+            return "unknown", str(role)
+        return "none", str(role)
     except Exception:
-        old = None
+        log.exception("focus detection failed; assuming unknown")
+        return "unknown", "exception"
+
+
+def copy_to_clipboard(text: str) -> bool:
     payload = text.encode("utf-8")
     for attempt in (1, 2):
         try:
             subprocess.run(["pbcopy"], input=payload, timeout=1, check=True)
-            break
+            return True
         except Exception:
             if attempt == 2:
-                log.exception("pbcopy failed twice; dictated text lost")
-                return
+                log.exception("pbcopy failed twice")
+                return False
             time.sleep(0.1)
+    return False
+
+
+def inject_text(text: str, restore_clipboard: bool = True) -> bool:
+    """Paste text into focused app via clipboard + ⌘V. Returns True if the
+    paste keystroke went out. On any failure the dictated text is left ON the
+    clipboard (and the old clipboard is not restored) so it stays recoverable
+    with a manual ⌘V. `restore_clipboard=False` also leaves it there on
+    success — used when we are not fully sure the paste landed anywhere."""
+    old = None
+    if restore_clipboard:
+        try:
+            old = subprocess.run(["pbpaste"], capture_output=True, timeout=1).stdout
+        except Exception:
+            old = None
+    if not copy_to_clipboard(text):
+        log.error("dictated text lost: could not reach the clipboard")
+        return False
     try:
         subprocess.run(
             ["osascript", "-e",
@@ -1069,7 +1367,7 @@ def inject_text(text: str):
         )
     except Exception:
         log.exception("paste keystroke failed; text left on clipboard — press ⌘V")
-        return
+        return False
 
     def restore():
         time.sleep(0.6)
@@ -1080,6 +1378,7 @@ def inject_text(text: str):
         except Exception:
             pass
     threading.Thread(target=restore, daemon=True).start()
+    return True
 
 
 def main():
@@ -1089,7 +1388,7 @@ def main():
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
-    overlay = Overlay()
+    overlay = Overlay(on_pause_toggle=lambda: _dictator and _dictator.toggle_pause())
 
     # UI preview: cycle overlay states with synthetic mic levels. No model,
     # no mic, no hotkeys, no instance lock — safe next to the real daemon.
@@ -1106,8 +1405,16 @@ def main():
                 for t in range(50):
                     overlay.push_level(abs(math.sin(t / 2.3)) * 0.09 + 0.004)
                     time.sleep(0.05)
+                overlay.update("paused")
+                time.sleep(3.0)
+                overlay.update("recording")
+                for t in range(30):
+                    overlay.push_level(abs(math.sin(t / 2.0)) * 0.08 + 0.004)
+                    time.sleep(0.05)
                 overlay.update("transcribing")
                 time.sleep(3.0)
+                overlay.show_copy("preview text with nowhere to go", "preview")
+                time.sleep(6.0)
                 overlay.update("idle")
                 time.sleep(1.5)
 
@@ -1130,7 +1437,8 @@ def main():
 
     global _dictator
     dictator = _dictator = Dictator(
-        on_state=overlay.update, on_level=overlay.push_level)
+        on_state=overlay.update, on_level=overlay.push_level,
+        on_copy=overlay.show_copy)
     dispatcher = TapDispatcher(dictator)
     status_menu = StatusMenu.alloc().init()  # noqa: F841 (kept alive by ref)
 
