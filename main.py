@@ -913,6 +913,7 @@ class Dictator:
                 log.exception("transcribe failed")
             finally:
                 self.job_started = None
+                mx.clear_cache()
                 if not self._copy_shown:
                     self.on_state("idle")
 
